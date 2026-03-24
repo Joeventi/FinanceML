@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Environment
+.env
+
+# Generated ML/chart artifacts
+app/files/mlChart/
+**/charts/
+**/models/
+**/rawData/*_temp.csv
+**/processed*.npy
+**/processed*.json
+**/training_plots.png
+*.pt
+*.pth
+
+# Notebooks/checkpoints
+*.ipynb
+.ipynb_checkpoints/

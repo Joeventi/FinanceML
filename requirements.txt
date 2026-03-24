@@ -1,0 +1,11 @@
+numpy
+pandas
+matplotlib
+mplfinance
+psutil
+pillow
+torch
+torchvision
+pydantic
+requests
+python-dateutil
