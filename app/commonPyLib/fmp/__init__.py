@@ -15,13 +15,11 @@ from .models import (
     Quotes,
     QuoteItem,
     PrePostMarketQuotes,
-    PrePostMarketQuoteItem
-)
-from .models.fincStatement import (
     CashFlowStatement,
     BalanceSheet,
     IncomeStatement,
     UnderlyingFincStatement,
+    PrePostMarketQuoteItem,
 )
 
 

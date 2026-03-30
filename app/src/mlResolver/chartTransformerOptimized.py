@@ -563,7 +563,7 @@ def chartDataTransformersOptimized(
     """
     
     start_time = time.time()
-    print(f"🚀 Starting optimized chart processing...")
+    print("Starting optimized chart processing...")
     print(f"Total charts to process: {len(graphData)}")
     print(f"Charts folder: {chartsFolderPath}")
     
@@ -1056,7 +1056,7 @@ def chartDataTransformersOptimized(
     total_charts_processed = len(existing_x) + processed_count
     overall_speed = total_charts_processed / total_time if total_time > 0 else 0
     
-    print(f"\n✅ Processing complete!")
+    print("\nProcessing complete!")
     print(f"Total time: {total_time:.2f}s")
     print(f"Total entries: {total_charts_processed}")
     print(f"New entries processed: {processed_count}")
