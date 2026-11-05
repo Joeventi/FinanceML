@@ -7,12 +7,15 @@ __pycache__/
 
 # Generated ML/chart artifacts
 app/files/mlChart/
+app/cache/
 **/charts/
 **/models/
 **/rawData/*_temp.csv
 **/processed*.npy
+**/processed*.npz
 **/processed*.json
 **/training_plots.png
+**/backtest_results/
 *.pt
 *.pth
 

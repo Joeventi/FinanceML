@@ -9,3 +9,5 @@ torchvision
 pydantic
 requests
 python-dateutil
+scikit-learn
+tensorboard
