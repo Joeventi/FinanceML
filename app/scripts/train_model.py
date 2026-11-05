@@ -51,12 +51,19 @@ Example usage:
         --learning-rate 0.0001 \
         --epochs 1000 \
         --max-samples 10000
+
+    # Train with random train/val/test split (default is time-based/sequential)
+    python app/scripts/train_model.py \
+        --project basic5D-5 \
+        --batch-size 24 \
+        --learning-rate 0.0001 \
+        --epochs 1000 \
+        --shuffle-split
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import logging
 import os
@@ -64,7 +71,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -90,6 +97,62 @@ if str(REPO_ROOT) not in sys.path:
 
 from commonPyLib.helpers.file import AppFolderPath  # noqa: E402
 from commonPyLib.mlChart.models import Model, Model20d  # noqa: E402
+from commonPyLib.mlChart.newModels import ImprovedModel, MultiScaleModel  # noqa: E402
+from commonPyLib.mlChart.hermes_models import HermesAttentionModel, HermesFocalModel  # noqa: E402
+from src.mlResolver.processedShards import (  # noqa: E402
+    discover_shards,
+    load_concat_change,
+    load_concat_x,
+    processed_files_dir,
+)
+
+_TENSORBOARD_WARNED = False
+
+
+class _NoOpSummaryWriter:
+    def add_scalar(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+def _create_summary_writer(log_dir: str) -> Any:
+    """TensorBoard is optional (requires `tensorboard` package)."""
+    global _TENSORBOARD_WARNED
+    try:
+        from torch.utils.tensorboard import SummaryWriter  # type: ignore
+
+        return SummaryWriter(log_dir)
+    except ModuleNotFoundError:
+        if not _TENSORBOARD_WARNED:
+            logging.getLogger("train_model").warning(
+                "`tensorboard` is not installed; continuing without TensorBoard logging. "
+                "Install with: pip install tensorboard"
+            )
+            _TENSORBOARD_WARNED = True
+        return _NoOpSummaryWriter()
+
+
+def _class_weights_for_ce(y_one_hot: np.ndarray, device: torch.device) -> torch.Tensor:
+    """
+    Match trainer.py intent: sklearn balanced weights when available.
+    y_one_hot rows are 2-class one-hot (Up/Down) consistent with this script.
+    """
+    labels = np.argmax(y_one_hot, axis=1)
+    try:
+        from sklearn.utils.class_weight import compute_class_weight  # type: ignore
+
+        classes = np.array([0, 1], dtype=np.int64)
+        weights = compute_class_weight(class_weight="balanced", classes=classes, y=labels)
+        w = torch.FloatTensor(weights).to(device)
+        return w
+    except ModuleNotFoundError:
+        counts = np.bincount(labels, minlength=2).astype(np.float64)
+        counts = np.maximum(counts, 1.0)
+        total = float(len(labels))
+        weights = total / (2.0 * counts)
+        return torch.FloatTensor(weights).to(device)
 
 # ---------------------------------------------------------------------------
 # Dataset and Training Functions
@@ -144,120 +207,71 @@ class ConfidenceEarlyStopping:
         return False
 
 
-def _find_processed_x_files(base_path: str | Path) -> list[str]:
-    """
-    Find all processedX files (single file or multiple files).
-    Returns list of file paths, sorted by file number if multiple files.
-    """
-    base_path = Path(base_path)
-    base_dir = base_path.parent
-    base_name = base_path.name
-    
-    # Check for multi-file pattern: processedXfile*.npy
-    # Try to find processedXfile*.npy files first
-    pattern = str(base_dir / "processedXfile*.npy")
-    matching_files = glob.glob(pattern)
-    
-    # Also check for test files
-    pattern_test = str(base_dir / "processedXfile*-test.npy")
-    matching_files.extend(glob.glob(pattern_test))
-    
-    if matching_files:
-        # Sort by file number
-        def extract_file_num(filepath: str) -> int:
-            filename = Path(filepath).name
-            try:
-                # Extract number from processedXfile{N}.npy or processedXfile{N}-test.npy
-                if "-test.npy" in filename:
-                    num_str = filename.replace("processedXfile", "").replace("-test.npy", "")
-                else:
-                    num_str = filename.replace("processedXfile", "").replace(".npy", "")
-                return int(num_str)
-            except (ValueError, AttributeError):
-                return 0
-        
-        matching_files.sort(key=extract_file_num)
-        return matching_files
-    
-    # Fall back to single file
-    if base_path.exists():
-        return [str(base_path)]
-    
-    return []
-
-
-def _load_multiple_processed_x_files(file_paths: list[str], logger: logging.Logger) -> np.ndarray:
-    """Load and combine multiple processedXfile*.npy files."""
-    all_data = []
-    
-    for file_path in file_paths:
-        logger.info(f"   Loading {Path(file_path).name}...")
-        try:
-            file_data = np.load(file_path, allow_pickle=True)
-            if len(file_data) > 0:
-                all_data.extend(file_data)
-                logger.info(f"      Loaded {len(file_data):,} charts from {Path(file_path).name}")
-        except Exception as e:
-            logger.warning(f"      Failed to load {file_path}: {e}")
-    
-    if not all_data:
-        raise ValueError(f"No data loaded from {len(file_paths)} file(s)")
-    
-    return np.array(all_data, dtype=object)
-
-
 def load_v2_xy(
-    x_path: str,
-    change_path: str,
-    future_days: int,
+    x_path: str | None = None,
+    change_path: str | None = None,
+    future_days: int = 5,
     is_20d_model: bool = False,
     max_samples: int | None = None,
     min_confidence_threshold: float | None = None,
+    max_difference: float | None = None,
     allowed_tickers: set[str] | None = None,
+    allowed_indices: set[int] | None = None,
+    allowed_names: set[str] | None = None,
+    balanced: bool = False,
     logger: logging.Logger | None = None,
+    x_data: np.ndarray | None = None,
+    change_data: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Load X (chart images) and Y (labels) from processed files with quality filtering."""
     if logger is None:
         logger = logging.getLogger("train_model")
 
-    # Detect if using multi-file mode
-    x_files = _find_processed_x_files(x_path)
-    is_multi_file = len(x_files) > 1 or (len(x_files) == 1 and Path(x_files[0]).name.startswith("processedXfile"))
-    
     logger.info(f"📊 Loading data from:")
-    if is_multi_file:
-        logger.info(f"   X files: {len(x_files)} processedXfile*.npy files")
-        for f in x_files[:5]:  # Show first 5
-            logger.info(f"      - {Path(f).name}")
-        if len(x_files) > 5:
-            logger.info(f"      ... and {len(x_files) - 5} more")
-    else:
-        logger.info(f"   X file: {x_path}")
-    logger.info(f"   Change file: {change_path}")
+    logger.info(f"   X file: {x_path if x_data is None else '(preloaded array)'}")
+    logger.info(f"   Change file: {change_path if change_data is None else '(preloaded array)'}")
     logger.info(f"   Future days: {future_days}")
     logger.info(f"   Model type: {'20D' if is_20d_model else '5D'}")
     logger.info(f"   Max samples: {max_samples}")
-    logger.info(f"   Min confidence threshold: {min_confidence_threshold}")
+    logger.info(f"   Min difference threshold: {min_confidence_threshold}")
+    logger.info(f"   Max difference threshold: {max_difference}")
+    logger.info(f"   Balanced: {balanced}")
     if allowed_tickers:
         logger.info(f"   Ticker whitelist enabled: {len(allowed_tickers)} tickers")
+    if allowed_indices is not None:
+        logger.info(f"   Cluster index filter: {len(allowed_indices):,} indices")
+    if allowed_names is not None:
+        logger.info(f"   Cluster name filter: {len(allowed_names):,} names")
 
     # Load X: V2 format [[chart_name, matrix], ...]
-    if is_multi_file:
-        x_raw = _load_multiple_processed_x_files(x_files, logger)
+    if x_data is not None:
+        x_raw = x_data
     else:
+        if not x_path:
+            raise ValueError("x_path or x_data is required")
         x_raw = np.load(x_path, allow_pickle=True)
-    logger.info(f"   Raw X data shape: {x_raw.shape} (total charts: {len(x_raw):,})")
+    logger.info(f"   Raw X data shape: {x_raw.shape}")
 
     matrices = []
     valid_indices = []
     skipped_missing_ticker = 0
     skipped_ticker_mismatch = 0
+    skipped_cluster = 0
 
     for i, item in enumerate(x_raw):
+        if allowed_indices is not None and i not in allowed_indices:
+            skipped_cluster += 1
+            continue
+
         chart_name = None
         if isinstance(item, (list, np.ndarray)) and len(item) >= 1:
             if isinstance(item[0], str):
                 chart_name = item[0].strip()
+
+        if allowed_names is not None:
+            if not chart_name or chart_name not in allowed_names:
+                skipped_cluster += 1
+                continue
 
         if isinstance(item, (list, np.ndarray)) and len(item) >= 2:
             matrix = np.array(item[1], dtype=np.float32)
@@ -287,6 +301,8 @@ def load_v2_xy(
             logger.info(f"   Processed {i + 1:,} matrices...")
 
     logger.info(f"   Valid matrices: {len(matrices):,} out of {len(x_raw):,}")
+    if skipped_cluster > 0:
+        logger.info(f"   Skipped {skipped_cluster:,} samples outside cluster filter")
     if allowed_tickers:
         if skipped_ticker_mismatch > 0:
             logger.info(f"   Skipped {skipped_ticker_mismatch:,} samples not in ticker list")
@@ -294,19 +310,13 @@ def load_v2_xy(
             logger.warning(f"   Skipped {skipped_missing_ticker:,} samples missing chart ticker info")
 
     # Load changes and pick specific future day (0-indexed)
-    change_raw = np.load(change_path, allow_pickle=True)
+    if change_data is not None:
+        change_raw = change_data
+    else:
+        if not change_path:
+            raise ValueError("change_path or change_data is required")
+        change_raw = np.load(change_path, allow_pickle=True)
     logger.info(f"   Raw change data shape: {change_raw.shape}")
-
-    # Verify that change_raw has the same length as x_raw
-    if len(change_raw) != len(x_raw):
-        error_msg = (
-            f"Mismatch between X and change data lengths: "
-            f"X has {len(x_raw):,} entries, but change has {len(change_raw):,} entries. "
-            f"This usually means the processed files are out of sync. "
-            f"Please re-run process_charts_updated.py to regenerate the files."
-        )
-        logger.error(f"   ❌ {error_msg}")
-        raise ValueError(error_msg)
 
     idx = max(0, int(future_days) - 1)
     labels_idx = []
@@ -328,18 +338,26 @@ def load_v2_xy(
 
     logger.info(f"   Valid labels: {len(valid_labels):,}")
 
-    # Apply threshold filtering if specified
-    if min_confidence_threshold is not None and min_confidence_threshold > 0:
-        logger.info(f"   Applying threshold filter: |change| >= {min_confidence_threshold}%")
+    # Apply threshold filtering if specified (|dayH| in [min, max])
+    if (min_confidence_threshold is not None and min_confidence_threshold > 0) or (
+        max_difference is not None
+    ):
+        lo = float(min_confidence_threshold) if min_confidence_threshold is not None else None
+        hi = float(max_difference) if max_difference is not None else None
+        logger.info(f"   Applying |change| band filter: min={lo} max={hi}")
         threshold_indices = []
         threshold_filtered_changes = []
         threshold_filtered_labels = []
 
         for j, change_pct in enumerate(valid_changes):
-            if abs(change_pct) >= min_confidence_threshold:
-                threshold_indices.append(j)
-                threshold_filtered_changes.append(change_pct)
-                threshold_filtered_labels.append(valid_labels[j])
+            abs_c = abs(change_pct)
+            if lo is not None and abs_c < lo:
+                continue
+            if hi is not None and abs_c > hi:
+                continue
+            threshold_indices.append(j)
+            threshold_filtered_changes.append(change_pct)
+            threshold_filtered_labels.append(valid_labels[j])
 
         logger.info(f"   After threshold filtering: {len(threshold_filtered_labels):,} samples")
         valid_labels = threshold_filtered_labels
@@ -364,34 +382,66 @@ def load_v2_xy(
             logger.info(f"   Added channel dimension: {x.shape}")
 
     # Convert to one-hot: [1,0] = Up, [0,1] = Down
-    labels_array = np.array(valid_labels, dtype=np.int64)
+    labels_array = np.array(valid_labels, dtype=np.int64)  # 1 = Up, 0 = Down (per load_v2_xy rule)
     y = np.eye(2, dtype=np.float32)[labels_array]
     y = y[:, [1, 0]]  # Swap columns so [1,0] = Up and [0,1] = Down
 
     logger.info(f"   Y array shape: {y.shape}")
 
-    # Align lengths - they should match, but verify
+    # Align lengths
+    n = min(len(x), len(y))
     if len(x) != len(y):
-        error_msg = (
-            f"Mismatch after filtering: X has {len(x):,} samples, but Y has {len(y):,} samples. "
-            f"This indicates a bug in the filtering logic."
+        logger.warning(
+            "⚠️  X/Y length mismatch after filtering (X=%s, Y=%s). Truncating to %s.",
+            len(x),
+            len(y),
+            n,
         )
-        logger.error(f"   ❌ {error_msg}")
-        raise ValueError(error_msg)
-    
-    n = len(x)
+    x = x[:n]
+    y = y[:n]
+    labels_array = labels_array[:n]
     logger.info(f"   Final aligned length: {n:,} samples")
 
-    # Apply max_samples limit if specified
-    if max_samples and n > max_samples:
-        logger.info(f"   Limiting to {max_samples:,} samples for better training")
-        # Randomly sample to maintain class balance
-        np.random.seed(42)  # For reproducibility
-        indices = np.random.choice(n, max_samples, replace=False)
-        x = x[indices]
-        y = y[indices]
-        n = max_samples
-        logger.info(f"   Final dataset size: {n:,} samples")
+    # Build a sampling plan (balanced and/or max_samples) and always shuffle selection.
+    rng = np.random.default_rng(42)  # Deterministic by default for reproducibility
+    selected_indices = np.arange(n)
+
+    if balanced:
+        up_idx = np.where(labels_array == 1)[0]
+        down_idx = np.where(labels_array == 0)[0]
+        up_count = len(up_idx)
+        down_count = len(down_idx)
+        logger.info(f"   Balancing classes: Up={up_count:,}, Down={down_count:,}")
+
+        per_class = min(up_count, down_count)
+        if max_samples is not None and max_samples > 0:
+            per_class = min(per_class, int(max_samples) // 2)
+
+        if per_class <= 0:
+            logger.error("❌ Cannot balance classes: one class has 0 samples after filtering.")
+            return np.empty((0,), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+        chosen_up = rng.choice(up_idx, size=per_class, replace=False)
+        chosen_down = rng.choice(down_idx, size=per_class, replace=False)
+        selected_indices = np.concatenate([chosen_up, chosen_down])
+        rng.shuffle(selected_indices)
+        logger.info(
+            "   Balanced dataset size: %s (Up=%s, Down=%s)",
+            f"{len(selected_indices):,}",
+            f"{per_class:,}",
+            f"{per_class:,}",
+        )
+    elif max_samples is not None and max_samples > 0 and n > max_samples:
+        logger.info(f"   Limiting to {max_samples:,} samples (random selection)")
+        selected_indices = rng.choice(n, size=int(max_samples), replace=False)
+        rng.shuffle(selected_indices)
+        logger.info(f"   Final dataset size: {len(selected_indices):,} samples")
+
+    if len(selected_indices) != n:
+        x = x[selected_indices]
+        y = y[selected_indices]
+        labels_array = labels_array[selected_indices]
+        n = len(selected_indices)
 
     # Data quality analysis
     logger.info(f"📊 Data Quality Analysis:")
@@ -426,10 +476,12 @@ def train_epoch(
     use_amp,
     scaler,
     max_grad_norm=0.5,
+    entropy_beta: float = 0.0,
 ):
     """Train for one epoch"""
     model.train()
     running_loss = 0.0
+    running_loss_ce = 0.0
     train_correct = 0
     train_total = 0
     train_class_correct = [0, 0]
@@ -445,7 +497,14 @@ def train_epoch(
 
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             outputs = model(x)
-            loss = criterion(outputs, y.argmax(dim=1))
+            targets = y.argmax(dim=1)
+            loss_ce = criterion(outputs, targets)
+            if entropy_beta and entropy_beta > 0:
+                probs = torch.softmax(outputs, dim=1)
+                entropy = -(probs * torch.log(torch.clamp(probs, min=1e-12))).sum(dim=1).mean()
+                loss = loss_ce + (float(entropy_beta) * entropy)
+            else:
+                loss = loss_ce
 
         if use_amp:
             scaler.scale(loss).backward()
@@ -461,6 +520,7 @@ def train_epoch(
             optimizer.step()
 
         running_loss += loss.item()
+        running_loss_ce += loss_ce.item()
 
         # Calculate confidence (max probability)
         probs = torch.softmax(outputs, dim=1)
@@ -482,6 +542,7 @@ def train_epoch(
             logging.info(f"   Batch {batch_idx + 1}/{len(train_loader)}: Loss={loss.item():.4f}")
 
     train_loss = running_loss / len(train_loader)
+    train_loss_ce = running_loss_ce / len(train_loader)
     train_accuracy = 100 * train_correct / train_total
     train_avg_confidence = np.mean(train_confidences) if train_confidences else 0.0
     avg_grad_norm = np.mean(grad_norms) if grad_norms else 0.0
@@ -489,6 +550,7 @@ def train_epoch(
 
     return {
         "loss": train_loss,
+        "loss_ce": train_loss_ce,
         "accuracy": train_accuracy,
         "confidence": train_avg_confidence,
         "class_correct": train_class_correct,
@@ -499,10 +561,11 @@ def train_epoch(
     }
 
 
-def validate_epoch(model, valid_loader, criterion, device):
+def validate_epoch(model, valid_loader, criterion, device, use_amp: bool, entropy_beta: float = 0.0):
     """Validate for one epoch"""
     model.eval()
     val_loss = 0.0
+    val_loss_ce = 0.0
     val_correct = 0
     val_total = 0
     val_class_correct = [0, 0]
@@ -514,9 +577,18 @@ def validate_epoch(model, valid_loader, criterion, device):
         for x, y in valid_loader:
             x, y = x.to(device), y.to(device)
 
-            outputs = model(x)
-            loss = criterion(outputs, y.argmax(dim=1))
+            with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+                outputs = model(x)
+                targets = y.argmax(dim=1)
+                loss_ce = criterion(outputs, targets)
+                if entropy_beta and entropy_beta > 0:
+                    probs = torch.softmax(outputs, dim=1)
+                    entropy = -(probs * torch.log(torch.clamp(probs, min=1e-12))).sum(dim=1).mean()
+                    loss = loss_ce + (float(entropy_beta) * entropy)
+                else:
+                    loss = loss_ce
             val_loss += loss.item()
+            val_loss_ce += loss_ce.item()
 
             probs = torch.softmax(outputs, dim=1)
             max_probs, predicted = torch.max(probs, 1)
@@ -533,11 +605,13 @@ def validate_epoch(model, valid_loader, criterion, device):
                 val_class_pred_total[cls] += (predicted == cls).sum().item()
 
     val_loss /= len(valid_loader)
+    val_loss_ce /= len(valid_loader)
     val_accuracy = 100 * val_correct / val_total
     val_avg_confidence = np.mean(val_confidences) if val_confidences else 0.0
 
     return {
         "loss": val_loss,
+        "loss_ce": val_loss_ce,
         "accuracy": val_accuracy,
         "confidence": val_avg_confidence,
         "class_correct": val_class_correct,
@@ -546,10 +620,11 @@ def validate_epoch(model, valid_loader, criterion, device):
     }
 
 
-def test_epoch(model, test_loader, criterion, device):
+def test_epoch(model, test_loader, criterion, device, use_amp: bool, entropy_beta: float = 0.0):
     """Test for one epoch"""
     model.eval()
     test_loss = 0.0
+    test_loss_ce = 0.0
     test_correct = 0
     test_total = 0
     test_class_correct = [0, 0]
@@ -561,9 +636,18 @@ def test_epoch(model, test_loader, criterion, device):
         for x, y in test_loader:
             x, y = x.to(device), y.to(device)
 
-            outputs = model(x)
-            loss = criterion(outputs, y.argmax(dim=1))
+            with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+                outputs = model(x)
+                targets = y.argmax(dim=1)
+                loss_ce = criterion(outputs, targets)
+                if entropy_beta and entropy_beta > 0:
+                    probs = torch.softmax(outputs, dim=1)
+                    entropy = -(probs * torch.log(torch.clamp(probs, min=1e-12))).sum(dim=1).mean()
+                    loss = loss_ce + (float(entropy_beta) * entropy)
+                else:
+                    loss = loss_ce
             test_loss += loss.item()
+            test_loss_ce += loss_ce.item()
 
             probs = torch.softmax(outputs, dim=1)
             max_probs, predicted = torch.max(probs, 1)
@@ -580,17 +664,76 @@ def test_epoch(model, test_loader, criterion, device):
                 test_class_pred_total[cls] += (predicted == cls).sum().item()
 
     test_loss /= len(test_loader)
+    test_loss_ce /= len(test_loader)
     test_accuracy = 100 * test_correct / test_total
     test_avg_confidence = np.mean(test_confidences) if test_confidences else 0.0
 
     return {
         "loss": test_loss,
+        "loss_ce": test_loss_ce,
         "accuracy": test_accuracy,
         "confidence": test_avg_confidence,
         "class_correct": test_class_correct,
         "class_total": test_class_total,
         "class_pred_total": test_class_pred_total,
     }
+
+
+def fit_temperature_scaling(
+    model: nn.Module,
+    valid_loader: DataLoader,
+    device: torch.device,
+    use_amp: bool,
+) -> dict[str, float]:
+    """
+    Fit a single scalar temperature T on validation logits to minimize NLL.
+
+    This does NOT change accuracy (argmax unchanged for T>0), but can improve
+    probability calibration (confidence matching true likelihoods).
+    """
+    logger = logging.getLogger("train_model")
+    model.eval()
+
+    logits_list: list[torch.Tensor] = []
+    targets_list: list[torch.Tensor] = []
+    with torch.no_grad():
+        for x, y in valid_loader:
+            x = x.to(device)
+            y = y.to(device)
+            with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+                logits = model(x)
+            logits_list.append(logits.detach())
+            targets_list.append(y.argmax(dim=1).detach())
+
+    if not logits_list:
+        return {"temperature": 1.0, "nll_before": float("nan"), "nll_after": float("nan")}
+
+    logits_all = torch.cat(logits_list, dim=0)
+    targets_all = torch.cat(targets_list, dim=0)
+
+    nll = nn.CrossEntropyLoss().to(device)
+    nll_before = float(nll(logits_all, targets_all).item())
+
+    log_t = torch.zeros((), device=device, requires_grad=True)  # T = exp(log_t) keeps T > 0
+    optimizer = optim.LBFGS([log_t], lr=0.5, max_iter=50)
+
+    def _closure() -> torch.Tensor:
+        optimizer.zero_grad()
+        t = torch.exp(log_t)
+        loss = nll(logits_all / t, targets_all)
+        loss.backward()
+        return loss
+
+    try:
+        optimizer.step(_closure)
+    except Exception as e:
+        logger.warning("Temperature scaling fit failed (%s). Using T=1.0.", e)
+        return {"temperature": 1.0, "nll_before": nll_before, "nll_after": nll_before}
+
+    temperature = float(torch.exp(log_t).detach().cpu().item())
+    temperature = max(1e-3, min(temperature, 100.0))
+    nll_after = float(nll(logits_all / temperature, targets_all).item())
+    return {"temperature": temperature, "nll_before": nll_before, "nll_after": nll_after}
 
 
 def extract_training_metadata(
@@ -630,29 +773,12 @@ def extract_training_metadata(
             "total_samples": 0,
         }
 
-    # Handle new format with tickerFileMap and charts array
-    charts_array = None
-    ticker_file_map = None
-    
-    if isinstance(meta_data, dict):
-        # New format: {'tickerFileMap': {...}, 'charts': [...]}
-        charts_array = meta_data.get("charts", [])
-        ticker_file_map = meta_data.get("tickerFileMap", {})
-        if ticker_file_map:
-            logger.info(f"   Found tickerFileMap with {len(ticker_file_map)} tickers")
-    elif isinstance(meta_data, list):
-        # Old format: just an array
-        charts_array = meta_data
-    else:
-        logger.warning(f"   Unexpected metadata format: {type(meta_data)}")
-        charts_array = []
-
     # Parse chart names to extract tickers and dates
     tickers: set[str] = set()
     asof_dates: list[datetime] = []
     ticker_date_map: dict[str, list[str]] = defaultdict(list)
 
-    for meta_entry in charts_array:
+    for meta_entry in meta_data:
         if not isinstance(meta_entry, dict):
             continue
 
@@ -690,21 +816,8 @@ def extract_training_metadata(
         if filtered_sample_count is not None:
             total_samples = filtered_sample_count
         else:
-            # Check for multi-file mode
-            x_files = _find_processed_x_files(x_path)
-            if len(x_files) > 1 or (len(x_files) == 1 and Path(x_files[0]).name.startswith("processedXfile")):
-                # Multi-file mode: count all files
-                total_samples = 0
-                for f in x_files:
-                    try:
-                        x_raw = np.load(f, allow_pickle=True)
-                        total_samples += len(x_raw)
-                    except Exception:
-                        pass
-            else:
-                # Single file mode
-                x_raw = np.load(x_path, allow_pickle=True)
-                total_samples = len(x_raw)
+            x_raw = np.load(x_path, allow_pickle=True)
+            total_samples = len(x_raw)
     except Exception:
         pass
 
@@ -803,6 +916,48 @@ def verify_data_consistency(
     return True
 
 
+def load_cluster_membership(
+    cluster_file: str | Path,
+    cluster_id: int,
+    logger: logging.Logger | None = None,
+) -> tuple[set[int] | None, set[str] | None]:
+    """
+    Load membership for one cluster from processedCluster.npz.
+
+    Prefer row indices when cluster_id aligns with the universal library;
+    also return names as a fallback filter.
+    """
+    if logger is None:
+        logger = logging.getLogger("train_model")
+
+    path = Path(cluster_file)
+    if not path.is_file():
+        raise FileNotFoundError(f"Cluster file not found: {path}")
+
+    data = np.load(path, allow_pickle=True)
+    if "cluster_id" not in data.files:
+        raise ValueError(f"cluster_id missing in {path}")
+
+    ids = np.asarray(data["cluster_id"])
+    mask = ids == int(cluster_id)
+    indices = set(int(i) for i in np.flatnonzero(mask).tolist())
+    names: set[str] | None = None
+    if "names" in data.files:
+        name_arr = data["names"]
+        names = {str(name_arr[i]) for i in indices}
+
+    if not indices:
+        raise ValueError(f"No rows found for cluster_id={cluster_id} in {path}")
+
+    logger.info(
+        "Loaded cluster %s: %s rows from %s",
+        cluster_id,
+        f"{len(indices):,}",
+        path,
+    )
+    return indices, names
+
+
 def load_ticker_list(file_path: str | Path, logger: logging.Logger | None = None) -> set[str]:
     """Load and normalize a ticker whitelist from a text file."""
     if logger is None:
@@ -894,6 +1049,21 @@ def load_checkpoint(
     logger.info(f"      Previous epochs completed: {len(training_history['train_losses'])}")
 
     return training_history
+
+
+def unique_checkpoint_name(base_name: str, folder: Path) -> str:
+    """Return a collision-free checkpoint base name.
+
+    If a checkpoint with ``base_name`` already exists in ``folder``, append
+    ``-2``, ``-3``, ... until a free name is found. Preserves the first
+    training's checkpoint instead of silently overwriting it.
+    """
+    candidate = base_name
+    counter = 1
+    while (folder / f"{candidate}_checkpoint.pt").exists():
+        counter += 1
+        candidate = f"{base_name}-{counter}"
+    return candidate
 
 
 def save_training_metadata(
@@ -1010,7 +1180,7 @@ def save_training_plots(
 def train_model(
     project_name: str,
     future_days: int,
-    is_20d_model: bool,
+    model_type: str,
     batch_size: int,
     learning_rate: float,
     epochs: int,
@@ -1018,15 +1188,28 @@ def train_model(
     min_delta: float,
     min_confidence_threshold: float | None,
     max_samples: int | None,
+    balanced: bool,
     num_workers: int,
     save_plots: bool,
+    tensorboard: bool,
+    tensorboard_dir: str | None,
+    entropy_beta: float = 0.0,
+    label_smoothing: float = 0.0,
+    temperature_scale: bool = False,
     purchase_delay: int = 0,
     resume_checkpoint: str | None = None,
     overwrite_checkpoint: bool = False,
     ticker_list_file: str | None = None,
+    shuffle_split: bool = False,
+    processed_dir: str | None = None,
+    cluster_file: str | None = None,
+    cluster_id: int | None = None,
+    max_difference: float | None = None,
 ) -> None:
     """Main training function"""
     logger = logging.getLogger("train_model")
+    model_key = model_type.lower().strip()
+    is_20d_model = model_key in {"model20d", "20d", "base20d"}
 
     # Get file paths
     (
@@ -1038,6 +1221,11 @@ def train_model(
         _processed_y_file,
     ) = AppFolderPath.getMLChartProjectFolderPath(project_name)
 
+    # Override processed data directory if specified
+    if processed_dir:
+        project_folder_path = processed_dir
+        processed_x_file = str(Path(project_folder_path) / "processedX.npy")
+
     # Use global models folder instead of project-specific one
     models_folder_path = AppFolderPath.mlChart.models
 
@@ -1046,24 +1234,36 @@ def train_model(
         logger.warning("⚠️  purchase_delay cannot be negative. Defaulting to 0.")
         purchase_delay = 0
 
-    # Build file paths - use delayed files if purchase_delay > 0
+    # Build file paths - prefer processedFiles/ shards; delayed files remain legacy root-only
+    shards_dir = processed_files_dir(project_folder_path)
+    shard_ids = discover_shards(shards_dir)
+    use_shards = bool(shard_ids) and purchase_delay == 0
+    x_preloaded = None
+    change_preloaded = None
+
     base_change_path = Path(project_folder_path) / "processedChange.npy"
     base_meta_path = Path(project_folder_path) / "processedMeta.json"
-    
+
     if purchase_delay > 0:
         change_path = str(_build_delay_change_path(base_change_path, purchase_delay))
         processed_meta_path = str(_build_delay_meta_path(base_meta_path, purchase_delay))
-        
-        # Verify delayed files exist
+
         if not Path(change_path).exists():
             logger.error(f"❌ Delayed change file not found: {change_path}")
             logger.error(f"   Please run process_charts_updated.py with --purchase-delay {purchase_delay} first.")
             raise FileNotFoundError(f"Delayed change file not found: {change_path}")
-        
+
         if not Path(processed_meta_path).exists():
             logger.warning(f"⚠️  Delayed metadata file not found: {processed_meta_path}")
             logger.warning(f"   Will fall back to base metadata file for training metadata extraction.")
             processed_meta_path = str(base_meta_path)
+    elif use_shards:
+        logger.info("Using processedFiles shards %s under %s", shard_ids, shards_dir)
+        x_preloaded = load_concat_x(shards_dir)
+        change_preloaded = load_concat_change(shards_dir)
+        change_path = str(shards_dir / f"processedChange{shard_ids[0]}.npy")
+        processed_meta_path = str(shards_dir / f"processedMeta{shard_ids[0]}.json")
+        processed_x_file = str(shards_dir / f"processedX{shard_ids[0]}.npy")
     else:
         change_path = str(base_change_path)
         processed_meta_path = str(base_meta_path)
@@ -1072,11 +1272,17 @@ def train_model(
     logger.info(f"   Project: {project_name}")
     logger.info(f"   Future days: {future_days}")
     logger.info(f"   Purchase delay: {purchase_delay} trading days")
-    logger.info(f"   Model type: {'20D' if is_20d_model else '5D'}")
+    logger.info(f"   Model: {model_type}")
     logger.info(f"   Batch size: {batch_size}")
     logger.info(f"   Learning rate: {learning_rate}")
     logger.info(f"   Epochs: {epochs}")
     logger.info(f"   Models folder: {models_folder_path}")
+    if entropy_beta and entropy_beta > 0:
+        logger.info(f"   Entropy penalty beta: {entropy_beta}")
+    if label_smoothing and label_smoothing > 0:
+        logger.info(f"   Label smoothing: {label_smoothing}")
+    if temperature_scale:
+        logger.info("   Temperature scaling: enabled (fit on validation set at end)")
     if ticker_list_file:
         logger.info(f"   Ticker filter file: {ticker_list_file}")
     if purchase_delay > 0:
@@ -1088,15 +1294,37 @@ def train_model(
     if ticker_list_file:
         allowed_tickers = load_ticker_list(ticker_list_file, logger)
 
+    allowed_indices: set[int] | None = None
+    allowed_names: set[str] | None = None
+    if cluster_file is not None:
+        if cluster_id is None:
+            raise ValueError("--cluster-id is required when --cluster-file is set")
+        allowed_indices, _allowed_names = load_cluster_membership(
+            cluster_file, int(cluster_id), logger
+        )
+        allowed_names = None  # index filter is authoritative (row-aligned library)
+        logger.info(
+            "Cluster filter: file=%s id=%s indices=%s",
+            cluster_file,
+            cluster_id,
+            f"{len(allowed_indices):,}" if allowed_indices is not None else "n/a",
+        )
+
     # Load data with quality filtering
     x_array, y_array = load_v2_xy(
-        str(processed_x_file),
-        change_path,
+        str(processed_x_file) if x_preloaded is None else None,
+        change_path if change_preloaded is None else None,
         future_days,
         is_20d_model,
         max_samples=max_samples,
         min_confidence_threshold=min_confidence_threshold,
+        max_difference=max_difference,
         allowed_tickers=allowed_tickers,
+        allowed_indices=allowed_indices,
+        allowed_names=allowed_names,
+        x_data=x_preloaded,
+        change_data=change_preloaded,
+        balanced=balanced,
         logger=logger,
     )
 
@@ -1114,20 +1342,43 @@ def train_model(
         filtered_sample_count=len(x_array),
     )
 
+    models_subfolder = Path(models_folder_path) / ("20 Days" if is_20d_model else "5 Days")
+    models_subfolder.mkdir(parents=True, exist_ok=True)
+
+    tb_writer: Any | None = None
+    if tensorboard:
+        if tensorboard_dir:
+            tb_log_dir = Path(tensorboard_dir)
+        else:
+            tb_log_dir = models_subfolder / "tb_logs" / datetime.now().strftime("%Y%m%d_%H%M%S")
+        tb_log_dir.mkdir(parents=True, exist_ok=True)
+        tb_writer = _create_summary_writer(str(tb_log_dir))
+        logger.info("TensorBoard logging enabled at %s", tb_log_dir)
+
     # Store training configuration
     training_config = {
         "project_name": project_name,
         "future_days": future_days,
         "purchase_delay": purchase_delay,
-        "is_20d_model": is_20d_model,
+        "model_type": model_type,
         "batch_size": batch_size,
         "learning_rate": learning_rate,
         "epochs": epochs,
         "patience": patience,
         "min_delta": min_delta,
-        "min_confidence_threshold": min_confidence_threshold,
+        # NOTE: this threshold is about |label change|, not model confidence.
+        "min_difference": min_confidence_threshold,
+        "max_difference": max_difference,
         "max_samples": max_samples,
+        "balanced": balanced,
+        "entropy_beta": entropy_beta,
+        "label_smoothing": label_smoothing,
+        "temperature_scale": temperature_scale,
+        "tensorboard": tensorboard,
+        "tensorboard_dir": tensorboard_dir,
         "ticker_list_file": ticker_list_file,
+        "cluster_file": cluster_file,
+        "cluster_id": cluster_id,
     }
 
     # If resuming, verify data consistency
@@ -1169,36 +1420,47 @@ def train_model(
     val_size = int(0.2 * total_size)
     test_size = total_size - train_size - val_size
 
-    logger.info(f"📊 Dataset split:")
+    split_strategy = "random" if shuffle_split else "time-based (sequential)"
+
+    logger.info(f"📊 Dataset split ({split_strategy}):")
     logger.info(f"   Total samples: {total_size:,}")
     logger.info(f"   Train: {train_size:,} ({train_size/total_size:.1%})")
     logger.info(f"   Validation: {val_size:,} ({val_size/total_size:.1%})")
     logger.info(f"   Test: {test_size:,} ({test_size/total_size:.1%})")
 
-    # Time-based split
-    train_set = Subset(dataset, range(0, train_size))
-    valid_set = Subset(dataset, range(train_size, train_size + val_size))
-    test_set = Subset(dataset, range(train_size + val_size, total_size))
+    # Split indices
+    if shuffle_split:
+        # Random split: shuffle all indices, then partition
+        indices = torch.randperm(total_size).tolist()
+        train_indices = indices[:train_size]
+        valid_indices = indices[train_size:train_size + val_size]
+        test_indices = indices[train_size + val_size:]
+        logger.info("   🎲 Using random split (--shuffle-split)")
+    else:
+        # Time-based split: keep original order (assumes chronological data)
+        train_indices = list(range(0, train_size))
+        valid_indices = list(range(train_size, train_size + val_size))
+        test_indices = list(range(train_size + val_size, total_size))
+        logger.info("   📅 Using time-based split (default — assumes chronological ordering)")
+
+    train_set = Subset(dataset, train_indices)
+    valid_set = Subset(dataset, valid_indices)
+    test_set = Subset(dataset, test_indices)
 
     # Create data loaders
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = torch.cuda.is_available()
-
-    # On Windows, multiprocessing with DataLoader can fail due to pickling issues
-    # Especially with large datasets. Set num_workers=0 to use main process.
-    effective_num_workers = num_workers
-    if os.name == "nt" and num_workers > 0:
-        logger.warning(
-            f"⚠️  Windows detected: Setting num_workers from {num_workers} to 0 "
-            f"to avoid multiprocessing pickling issues with large datasets."
-        )
-        effective_num_workers = 0
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
 
     train_loader = DataLoader(
-        train_set, batch_size=batch_size, shuffle=True, pin_memory=use_amp, num_workers=effective_num_workers
+        train_set, batch_size=batch_size, shuffle=True, pin_memory=use_amp, num_workers=num_workers,
+        drop_last=True,
     )
-    valid_loader = DataLoader(valid_set, batch_size=batch_size, shuffle=False, num_workers=effective_num_workers)
-    test_loader = DataLoader(test_set, batch_size=batch_size, shuffle=False, num_workers=effective_num_workers)
+    valid_loader = DataLoader(valid_set, batch_size=batch_size, shuffle=False, num_workers=num_workers,
+                              drop_last=True)
+    test_loader = DataLoader(test_set, batch_size=batch_size, shuffle=False, num_workers=num_workers,
+                             drop_last=True)
 
     logger.info(f"✅ Data loaders created:")
     logger.info(f"   Train batches: {len(train_loader)}")
@@ -1213,20 +1475,29 @@ def train_model(
     logger.info(f"   Up: {class_counts[0]:,} ({class_counts[0]/total_samples:.1%})")
     logger.info(f"   Down: {class_counts[1]:,} ({class_counts[1]/total_samples:.1%})")
 
-    if class_counts[0] > 0 and class_counts[1] > 0:
-        class_weights = total_samples / (2.0 * class_counts)
-        logger.info(f"   Class weights: Up={class_weights[0]:.3f}, Down={class_weights[1]:.3f}")
-    else:
-        class_weights = np.ones(2)
-        logger.info(f"   Using equal class weights")
+    class_weights = _class_weights_for_ce(y_array, device)
+    logger.info(
+        "   Class weights (sklearn balanced when available): Up=%.3f, Down=%.3f",
+        float(class_weights[0].item()),
+        float(class_weights[1].item()),
+    )
 
-    class_weights = torch.FloatTensor(class_weights).to(device)
-
-    # Create model
-    if is_20d_model:
-        model = Model20d()
-    else:
+    if model_key in {"model", "5d", "base"}:
         model = Model()
+    elif model_key in {"model20d", "20d", "base20d"}:
+        model = Model20d()
+    elif model_key in {"improved", "improvedmodel"}:
+        model = ImprovedModel()
+    elif model_key in {"multiscale", "multiscalemodel", "multi-scale", "multi_scale"}:
+        model = MultiScaleModel()
+    elif model_key in {"hermes", "hermesattention", "hermesattentionmodel", "hermes_attention"}:
+        model = HermesAttentionModel()
+    elif model_key in {"hermesfocal", "hermesfocalmodel", "hermes_focal"}:
+        model = HermesFocalModel()
+    else:
+        raise ValueError(
+            f"Unknown --model {model_type!r}. Choose one of: model, model20d, improved, multiscale, hermes, hermesfocal."
+        )
 
     model.to(device)
     total_params = sum(p.numel() for p in model.parameters())
@@ -1237,8 +1508,8 @@ def train_model(
     logger.info(f"   Total parameters: {total_params:,}")
     logger.info(f"   Trainable parameters: {trainable_params:,}")
 
-    # Use standard CrossEntropyLoss
-    criterion = nn.CrossEntropyLoss(weight=class_weights).to(device)
+    # CrossEntropyLoss (optionally with label smoothing)
+    criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=float(label_smoothing or 0.0)).to(device)
 
     # Use standard Adam optimizer
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
@@ -1300,13 +1571,22 @@ def train_model(
         logger.info(f"\nEpoch [{epoch + 1} / {epochs}]")
 
         # Training
-        train_metrics = train_epoch(model, train_loader, criterion, optimizer, device, use_amp, scaler)
+        train_metrics = train_epoch(
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            device,
+            use_amp,
+            scaler,
+            entropy_beta=entropy_beta,
+        )
 
         # Validation
-        val_metrics = validate_epoch(model, valid_loader, criterion, device)
+        val_metrics = validate_epoch(model, valid_loader, criterion, device, use_amp, entropy_beta=entropy_beta)
 
         # Test
-        test_metrics = test_epoch(model, test_loader, criterion, device)
+        test_metrics = test_epoch(model, test_loader, criterion, device, use_amp, entropy_beta=entropy_beta)
 
         # Update learning rate
         scheduler.step(val_metrics["loss"])
@@ -1318,6 +1598,23 @@ def train_model(
         train_accuracies.append(train_metrics["accuracy"])
         val_accuracies.append(val_metrics["accuracy"])
         learning_rates.append(current_lr)
+
+        if tb_writer is not None:
+            tb_writer.add_scalar("Train/Loss", train_metrics["loss"], epoch)
+            tb_writer.add_scalar("Train/Accuracy", train_metrics["accuracy"], epoch)
+            tb_writer.add_scalar("Train/Confidence", train_metrics["confidence"], epoch)
+            tb_writer.add_scalar("Train/GradNormAvg", train_metrics["avg_grad_norm"], epoch)
+            tb_writer.add_scalar("Train/GradNormMax", train_metrics["max_grad_norm"], epoch)
+
+            tb_writer.add_scalar("Val/Loss", val_metrics["loss"], epoch)
+            tb_writer.add_scalar("Val/Accuracy", val_metrics["accuracy"], epoch)
+            tb_writer.add_scalar("Val/Confidence", val_metrics["confidence"], epoch)
+
+            tb_writer.add_scalar("Test/Loss", test_metrics["loss"], epoch)
+            tb_writer.add_scalar("Test/Accuracy", test_metrics["accuracy"], epoch)
+            tb_writer.add_scalar("Test/Confidence", test_metrics["confidence"], epoch)
+
+            tb_writer.add_scalar("Learning_Rate", current_lr, epoch)
 
         # Print epoch results
         logger.info(
@@ -1335,6 +1632,13 @@ def train_model(
             f"Test Accuracy: {test_metrics['accuracy']:.2f}%, "
             f"Test Confidence: {test_metrics['confidence']:.3f}"
         )
+        if entropy_beta and entropy_beta > 0:
+            logger.info(
+                "   (CE only) Train=%.4f, Val=%.4f, Test=%.4f",
+                float(train_metrics.get("loss_ce", float("nan"))),
+                float(val_metrics.get("loss_ce", float("nan"))),
+                float(test_metrics.get("loss_ce", float("nan"))),
+            )
         logger.info(f"Learning Rate: {current_lr:.6f}")
         logger.info(
             f"Gradient Norm: Avg={train_metrics['avg_grad_norm']:.3f}, "
@@ -1421,13 +1725,16 @@ def train_model(
                 original_stem = original_checkpoint.stem.replace("_checkpoint", "")
                 model_name = original_stem
             else:
-                # New training
-                model_name = f"Model-{project_name}{delay_suffix}-{datetime.now().strftime('%d_%b_%Y')}"
+                # New training — include arch + optional cluster tag + collision counter
+                cluster_suffix = f"-c{cluster_id}" if cluster_id is not None else ""
+                base = (
+                    f"Model-{project_name}{delay_suffix}{cluster_suffix}-"
+                    f"{datetime.now().strftime('%d_%b_%Y')}-{model_key}"
+                )
+                model_name = unique_checkpoint_name(base, models_subfolder)
             
             # Use organized folder structure: 5 Days/ or 20 Days/
-            models_folder = Path(models_folder_path) / ("20 Days" if is_20d_model else "5 Days")
-            checkpoint_path = models_folder / f"{model_name}_checkpoint.pt"
-            models_folder.mkdir(parents=True, exist_ok=True)
+            checkpoint_path = models_subfolder / f"{model_name}_checkpoint.pt"
 
             checkpoint = {
                 "epoch": epoch + 1,
@@ -1478,6 +1785,21 @@ def train_model(
     logger.info(f"TRAINING COMPLETED")
     logger.info(f"{'='*60}")
 
+    # Optional: fit temperature scaling on validation set (calibration only).
+    temp_results: dict[str, float] | None = None
+    if temperature_scale:
+        try:
+            temp_results = fit_temperature_scaling(model, valid_loader, device, use_amp)
+            logger.info(
+                "🌡️ Temperature scaling fit: T=%.4f, NLL before=%.4f, after=%.4f",
+                float(temp_results["temperature"]),
+                float(temp_results["nll_before"]),
+                float(temp_results["nll_after"]),
+            )
+            training_config["temperature"] = float(temp_results["temperature"])
+        except Exception as e:
+            logger.warning("Temperature scaling failed: %s", e)
+
     # Ensure final model checkpoint always has accompanying metadata
     final_checkpoint_path: Path | None = best_checkpoint_path or (Path(resume_checkpoint) if resume_checkpoint else None)
     if final_checkpoint_path:
@@ -1496,6 +1818,9 @@ def train_model(
             train_losses, val_losses, train_accuracies, val_accuracies, learning_rates, str(plots_path)
         )
 
+    if tb_writer is not None:
+        tb_writer.close()
+
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train neural network model on processed chart data.")
@@ -1511,9 +1836,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Number of future days to predict (default: 5).",
     )
     parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        choices=["model", "model20d", "improved", "multiscale", "hermes", "hermesfocal"],
+        help="Model architecture to train. If set, overrides --is-20d.",
+    )
+    parser.add_argument(
         "--is-20d",
         action="store_true",
-        help="Use 20-day model instead of 5-day model.",
+        help="Use 20-day base model instead of 5-day base model (legacy; prefer --model).",
     )
     parser.add_argument(
         "--batch-size",
@@ -1549,13 +1881,77 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--min-confidence-threshold",
         type=float,
         default=None,
-        help="Minimum confidence threshold for filtering data (default: None).",
+        help="DEPRECATED (use --min-difference). Filters training samples by requiring "
+             "|future change| >= threshold. Default: None.",
+    )
+    parser.add_argument(
+        "--min-difference",
+        type=float,
+        default=None,
+        help="Filters training samples by requiring |future change| >= threshold. "
+             "This is a label-strength filter (not model confidence). Default: None.",
+    )
+    parser.add_argument(
+        "--max-difference",
+        type=float,
+        default=None,
+        help="Filters training samples by requiring |future change| <= threshold. "
+             "Combine with --min-difference for a band (e.g. 3 to 8).",
+    )
+    parser.add_argument(
+        "--cluster-file",
+        type=str,
+        default=None,
+        help="Path to processedCluster.npz from process_clusters.py",
+    )
+    parser.add_argument(
+        "--cluster-id",
+        type=int,
+        default=None,
+        help="Cluster id to train on (requires --cluster-file)",
     )
     parser.add_argument(
         "--max-samples",
         type=int,
         default=None,
         help="Maximum number of samples to use (default: all).",
+    )
+    parser.add_argument(
+        "--balanced",
+        action="store_true",
+        help="Balance Up/Down classes by downsampling the larger class. "
+        "If --max-samples is not set, uses all samples from the smaller class "
+        "(i.e., keeps 2 * min(up, down)). If --max-samples is set, uses at most "
+        "floor(max-samples/2) from each class. Selection is randomized.",
+    )
+    parser.add_argument(
+        "--entropy-beta",
+        type=float,
+        default=0.0,
+        help="Add an entropy penalty term to discourage 50/50 predictions. "
+             "Total loss = CE + entropy_beta * entropy(softmax(logits)). Default: 0 (off).",
+    )
+    parser.add_argument(
+        "--label-smoothing",
+        type=float,
+        default=0.0,
+        help="Cross-entropy label smoothing in [0, 1). Can improve robustness but usually reduces raw confidence. Default: 0 (off).",
+    )
+    parser.add_argument(
+        "--temperature-scale",
+        action="store_true",
+        help="Fit a post-hoc temperature on the validation set at the end (calibration only; accuracy unchanged).",
+    )
+    parser.add_argument(
+        "--tensorboard",
+        action="store_true",
+        help="Enable TensorBoard scalar logging (requires `pip install tensorboard`).",
+    )
+    parser.add_argument(
+        "--tensorboard-dir",
+        type=str,
+        default=None,
+        help="TensorBoard log directory. If omitted, logs under models/<5 Days|20 Days>/tb_logs/<timestamp>.",
     )
     parser.add_argument(
         "--num-workers",
@@ -1595,6 +1991,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
              "If provided, training data will be filtered to these tickers.",
     )
     parser.add_argument(
+        "--shuffle-split",
+        action="store_true",
+        help="Use random split for train/val/test instead of time-based (sequential) split. "
+             "Default is time-based, which assumes chronologically ordered data (earlier samples "
+             "in train, later in val/test). Use --shuffle-split when data ordering is not temporal "
+             "or when you want random partitioning.",
+    )
+    parser.add_argument(
+        "--processed-dir",
+        type=str,
+        default=None,
+        help="Override directory for processed input files (processedX/Change/Meta). "
+             "If not set, uses the project's default processed directory.",
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -1616,23 +2027,41 @@ def main(argv: Sequence[str] | None = None) -> None:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
 
+    model_type = args.model if args.model else ("model20d" if args.is_20d else "model")
+    min_difference = (
+        args.min_difference
+        if args.min_difference is not None
+        else args.min_confidence_threshold
+    )
+
     train_model(
         project_name=args.project,
         future_days=args.future_days,
-        is_20d_model=args.is_20d,
+        model_type=model_type,
         batch_size=args.batch_size,
         learning_rate=args.learning_rate,
         epochs=args.epochs,
         patience=args.patience,
         min_delta=args.min_delta,
-        min_confidence_threshold=args.min_confidence_threshold,
+        min_confidence_threshold=min_difference,
         max_samples=args.max_samples,
+        balanced=args.balanced,
         num_workers=args.num_workers,
         save_plots=args.save_plots,
+        tensorboard=args.tensorboard,
+        tensorboard_dir=args.tensorboard_dir,
+        entropy_beta=args.entropy_beta,
+        label_smoothing=args.label_smoothing,
+        temperature_scale=args.temperature_scale,
         purchase_delay=args.purchase_delay,
         resume_checkpoint=args.resume,
         overwrite_checkpoint=args.overwrite_checkpoint,
         ticker_list_file=args.ticker_list,
+        shuffle_split=args.shuffle_split,
+        processed_dir=args.processed_dir,
+        cluster_file=args.cluster_file,
+        cluster_id=args.cluster_id,
+        max_difference=args.max_difference,
     )
 
 

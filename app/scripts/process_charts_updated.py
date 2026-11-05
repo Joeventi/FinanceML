@@ -22,7 +22,6 @@ import json
 import logging
 import os
 import sys
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Sequence
@@ -31,6 +30,7 @@ import numpy as np
 import pandas as pd
 import psutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 
 # ---------------------------------------------------------------------------
 # Path setup
@@ -48,8 +48,14 @@ if str(REPO_ROOT) not in sys.path:
 from commonPyLib.helpers.file import AppFolderPath, FileHelper  # noqa: E402
 from commonPyLib.fmp import FMP  # noqa: E402
 from src.mlResolver.chartTransformerDML import chartDataTransformersDML  # noqa: E402
-from src.mlResolver.chartTransformerOptimized import chartDataTransformersOptimized, TimeoutRestartException  # noqa: E402
+from src.mlResolver.chartTransformerOptimized import chartDataTransformersOptimized  # noqa: E402
 from src.mlResolver.processDataToGraphData import processDataToGraphData  # noqa: E402
+from src.mlResolver.processedShards import (  # noqa: E402
+    DEFAULT_MAX_ENTRIES_PER_SHARD,
+    load_all_chart_names,
+    processed_files_dir,
+    total_processed_count,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -125,30 +131,84 @@ def check_corrupted_files(file_paths: list[str]) -> None:
             logging.info(f"ℹ️  {file_path} does not exist (will be created)")
 
 
-def load_processed_meta_file(meta_path: Path, logger: logging.Logger) -> set[str]:
-    """Load existing processed metadata file names, if the file exists."""
+def load_processed_meta_file(
+    meta_path: Path,
+    charts_folder: Path,
+    logger: logging.Logger,
+) -> set[str]:
+    """
+    Load processed chart names from processedMeta, but reconcile against the charts folder.
+
+    The charts folder is the source of truth: if processedMeta references charts that
+    are not present in `charts_folder`, those entries are ignored.
+    """
+    charts_folder_names = {p.stem for p in charts_folder.glob("*.png")} if charts_folder.exists() else set()
+
     processed_names: set[str] = set()
+    meta_data: list[dict] | None = None
+    if meta_path.exists():
+        try:
+            with meta_path.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, list):
+                meta_data = [e for e in loaded if isinstance(e, dict)]
+            else:
+                meta_data = []
+            for entry in meta_data:
+                name = entry.get("fileName")
+                if isinstance(name, str) and name.strip():
+                    processed_names.add(name.strip())
+            logger.info(
+                "Loaded %s existing chart names from %s",
+                f"{len(processed_names):,}",
+                meta_path.name,
+            )
+        except Exception as exc:
+            logger.warning(
+                "⚠️  Failed to load processed metadata from %s: %s. "
+                "Continuing without metadata deduplication.",
+                meta_path,
+                exc,
+            )
 
-    if not meta_path.exists():
-        return processed_names
-
-    try:
-        with meta_path.open("r", encoding="utf-8") as f:
-            meta_data = json.load(f)
-        for entry in meta_data:
-            name = entry.get("fileName")
-            if name:
-                processed_names.add(name)
-        logger.info(
-            f"Loaded {len(processed_names):,} existing chart names from {meta_path.name}"
-        )
-    except Exception as exc:
-        logger.warning(
-            "⚠️  Failed to load processed metadata from %s: %s. "
-            "Continuing without metadata deduplication.",
-            meta_path,
-            exc,
-        )
+    if charts_folder_names:
+        if processed_names:
+            missing_from_charts = processed_names - charts_folder_names
+            if missing_from_charts:
+                logger.warning(
+                    "⚠️  processedMeta contains %s entries not found in charts folder; "
+                    "charts folder takes precedence so these will be removed from the metadata file.",
+                    f"{len(missing_from_charts):,}",
+                )
+                processed_names = processed_names & charts_folder_names
+                # Persist cleanup to disk so the metadata stays in sync going forward.
+                if meta_path.exists() and meta_data is not None:
+                    cleaned_meta = [
+                        entry
+                        for entry in meta_data
+                        if isinstance(entry.get("fileName"), str)
+                        and entry["fileName"].strip() in charts_folder_names
+                    ]
+                    try:
+                        with meta_path.open("w", encoding="utf-8") as f:
+                            json.dump(cleaned_meta, f, ensure_ascii=False, indent=2)
+                        logger.info(
+                            "🧹 Cleaned %s; kept %s entries (removed %s stale entries).",
+                            meta_path.name,
+                            f"{len(cleaned_meta):,}",
+                            f"{len(meta_data) - len(cleaned_meta):,}",
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "⚠️  Failed to write cleaned metadata to %s: %s",
+                            meta_path,
+                            exc,
+                        )
+        else:
+            logger.info(
+                "No processedMeta entries loaded; charts folder currently has %s chart PNGs.",
+                f"{len(charts_folder_names):,}",
+            )
 
     return processed_names
 
@@ -541,6 +601,48 @@ def fetch_fmp_data_for_chart(
         return None
 
 
+def _load_chart_list_slice(
+    chart_list_path: Path,
+    offset: int = 0,
+    limit: int | None = None,
+) -> list[str]:
+    """Load chart stems from a one-name-per-line worklist, with optional offset/limit."""
+    names: list[str] = []
+    with open(chart_list_path, "r", encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if i < offset:
+                continue
+            name = line.strip()
+            if not name or name.startswith("#"):
+                continue
+            names.append(name)
+            if limit is not None and limit > 0 and len(names) >= limit:
+                break
+    return names
+
+
+def _tickers_and_dates_from_names(chart_names: Sequence[str]) -> dict:
+    """Extract unique tickers + as-of date range from chart stems (no filesystem scan)."""
+    tickers: set[str] = set()
+    asof_dates: list[datetime] = []
+    for name in chart_names:
+        parts = str(name).split("_")
+        if not parts:
+            continue
+        tickers.add(parts[0])
+        if len(parts) >= 3:
+            try:
+                asof_dates.append(pd.to_datetime(parts[2]))
+            except Exception:
+                continue
+    return {
+        "tickers": tickers,
+        "min_asof": min(asof_dates) if asof_dates else None,
+        "max_asof": max(asof_dates) if asof_dates else None,
+        "total_charts": len(chart_names),
+    }
+
+
 def build_graph_data(
     charts_folder: Path,
     raw_data_folder: Path,
@@ -549,17 +651,51 @@ def build_graph_data(
     max_items: int | None,
     logger: logging.Logger,
     processed_chart_names: set[str] | None = None,
+    chart_names: Sequence[str] | None = None,
 ) -> dict:
-    """Build graph_data from existing chart files and CSV data, fetching from FMP when needed."""
+    """Build graph_data from existing chart files and CSV data, fetching from FMP when needed.
+
+    If ``chart_names`` is provided, only those stems are considered (no full PNG folder scan).
+    """
     logger.info("Scanning existing charts and CSV data...")
 
-    # Find all PNG files in the charts folder
-    chart_files = list(charts_folder.glob("*.png"))
-    logger.info(f"Found {len(chart_files)} chart files in {charts_folder}")
+    processed_chart_names = processed_chart_names or set()
 
-    # Find all CSV temp files in the rawData folder
-    csv_files = list(raw_data_folder.glob("*_temp.csv"))
-    logger.info(f"Found {len(csv_files)} temp CSV files in {raw_data_folder}")
+    if chart_names is not None:
+        # Worklist mode: no glob over millions of PNGs.
+        pending_names = [n for n in chart_names if n not in processed_chart_names]
+        already_processed_skipped = len(chart_names) - len(pending_names)
+        if max_items is not None and max_items > 0:
+            pending_names = pending_names[:max_items]
+        logger.info(
+            "Worklist mode: %s named charts → %s pending (skipped already-processed: %s)",
+            f"{len(chart_names):,}",
+            f"{len(pending_names):,}",
+            f"{already_processed_skipped:,}",
+        )
+        needed_tickers = {n.split("_")[0] for n in pending_names if n}
+    else:
+        # Legacy: scan entire charts folder.
+        chart_files = list(charts_folder.glob("*.png"))
+        logger.info(f"Found {len(chart_files)} chart files in {charts_folder}")
+        pending_names = None  # filled in loop below
+        already_processed_skipped = 0
+        needed_tickers = None  # load all CSVs
+
+    # Find CSV temp files — optionally restricted to tickers in the worklist.
+    if needed_tickers is not None:
+        csv_files = [
+            raw_data_folder / f"{t}_temp.csv"
+            for t in sorted(needed_tickers)
+            if (raw_data_folder / f"{t}_temp.csv").is_file()
+        ]
+        logger.info(
+            f"Loading {len(csv_files)} ticker CSVs for worklist "
+            f"({len(needed_tickers)} unique tickers)"
+        )
+    else:
+        csv_files = list(raw_data_folder.glob("*_temp.csv"))
+        logger.info(f"Found {len(csv_files)} temp CSV files in {raw_data_folder}")
 
     # Build graph_data from existing chart files and CSV data
     graph_data = {}
@@ -567,8 +703,6 @@ def build_graph_data(
     csv_hit_count = 0
     fmp_fetch_count = 0
     skipped_count = 0
-    already_processed_skipped = 0
-    processed_chart_names = processed_chart_names or set()
 
     # First, load ticker CSVs to enable computing changes by as-of date + next N trading days
     csv_data_cache = {}
@@ -597,13 +731,18 @@ def build_graph_data(
         except Exception as e:
             logger.warning(f"Warning: Could not load CSV {csv_file}: {e}")
 
-    # Now match chart files with CSV data or fetch from FMP
-    for chart_file in chart_files:
-        # Extract chart name from filename (remove .png extension)
-        chart_name = chart_file.stem
-        if chart_name in processed_chart_names:
-            already_processed_skipped += 1
-            continue
+    # Iterate either the worklist stems or every PNG in the folder.
+    if pending_names is not None:
+        name_iter = pending_names
+    else:
+        name_iter = (p.stem for p in chart_files)
+
+    for chart_name in name_iter:
+        if pending_names is None:
+            # Legacy path still filters already-processed here.
+            if chart_name in processed_chart_names:
+                already_processed_skipped += 1
+                continue
         parts = chart_name.split("_")
         chart_ticker = parts[0] if len(parts) >= 4 else parts[0]
         initial_date = parts[1] if len(parts) >= 4 else None
@@ -698,7 +837,10 @@ def build_graph_data(
             break
 
     logger.info(f"\n📊 Graph Data Summary:")
-    logger.info(f"  Total charts found: {len(chart_files)}")
+    if chart_names is not None:
+        logger.info(f"  Worklist charts: {len(chart_names):,}")
+    else:
+        logger.info(f"  Total charts found: {len(chart_files):,}")
     logger.info(f"  Charts with CSV data: {csv_hit_count}")
     logger.info(f"  Charts fetched from FMP: {fmp_fetch_count}")
     logger.info(f"  Charts skipped (already processed): {already_processed_skipped}")
@@ -862,7 +1004,12 @@ def process_charts(
     threshold: float,
     purchase_delay: int = 0,
     fetch_workers: int = 30,
-    tickers_per_file: int | None = None,
+    output_dir: str | None = None,
+    ticker_list: set[str] | None = None,
+    chart_list_path: str | Path | None = None,
+    chart_list_offset: int = 0,
+    chart_list_limit: int | None = None,
+    skip_csv_fetch: bool = False,
 ) -> None:
     """Process existing charts and generate processedX.npy and processedChange.npy files."""
     logger = logging.getLogger("process_charts")
@@ -877,22 +1024,48 @@ def process_charts(
         _processed_y_file,
     ) = AppFolderPath.getMLChartProjectFolderPath(project_name)
 
-    # Determine processed change file path
-    if test_mode:
-        processed_change_file = str(Path(project_folder_path) / "processedChange-test.npy")
-        processed_x_file = str(Path(project_folder_path) / "processedX-test.npy")
-        processed_meta_file = str(Path(project_folder_path) / "processedMeta-test.json")
-    else:
-        processed_change_file = str(Path(project_folder_path) / "processedChange.npy")
-        processed_x_file = str(Path(project_folder_path) / "processedX.npy")
-        processed_meta_file = str(Path(project_folder_path) / "processedMeta.json")
+    # Override project folder for outputs if specified
+    if output_dir:
+        project_folder_path = output_dir
+        os.makedirs(output_dir, exist_ok=True)
 
     charts_folder = Path(charts_folder_path)
     raw_data_folder_path = Path(raw_data_folder)
 
+    # Shard mode is the default for production. Test mode still uses single files.
+    use_shards = not test_mode
+    processed_dir = processed_files_dir(project_folder_path)
+    if use_shards:
+        processed_dir.mkdir(parents=True, exist_ok=True)
+        processed_x_file = None
+        processed_change_file = None
+        processed_meta_file = None
+    else:
+        processed_change_file = str(Path(project_folder_path) / "processedChange-test.npy")
+        processed_x_file = str(Path(project_folder_path) / "processedX-test.npy")
+        processed_meta_file = str(Path(project_folder_path) / "processedMeta-test.json")
+
     if purchase_delay < 0:
         logger.warning("purchase_delay cannot be negative. Defaulting to 0.")
         purchase_delay = 0
+
+    worklist_names: list[str] | None = None
+    if chart_list_path:
+        worklist_names = _load_chart_list_slice(
+            Path(chart_list_path),
+            offset=max(0, int(chart_list_offset)),
+            limit=chart_list_limit,
+        )
+        logger.info(
+            "Loaded worklist slice from %s (offset=%s, limit=%s) → %s charts",
+            chart_list_path,
+            chart_list_offset,
+            chart_list_limit if chart_list_limit is not None else "all",
+            f"{len(worklist_names):,}",
+        )
+        if not worklist_names:
+            logger.warning("Worklist slice is empty — nothing to process.")
+            return
 
     logger.info("Configuration:")
     logger.info(f"Project: {project_name}")
@@ -901,53 +1074,103 @@ def process_charts(
     logger.info(f"Batch Size: {batch_size}")
     logger.info(f"Use DML: {use_dml}")
     logger.info(f"Test Mode: {test_mode}")
-    logger.info(f"Tickers per file: {tickers_per_file if tickers_per_file else 'unlimited (single file)'}")
     logger.info(f"Charts folder: {charts_folder}")
-    logger.info(f"Output files:")
-    if tickers_per_file:
-        logger.info(f"  - {processed_x_file} (will be split into processedXfile*.npy)")
+    if worklist_names is not None:
+        logger.info(f"Worklist mode: {len(worklist_names):,} charts (skip full PNG scan)")
+    if use_shards:
+        logger.info(f"Output mode: shards under {processed_dir}")
+        logger.info(f"  max entries/shard: {DEFAULT_MAX_ENTRIES_PER_SHARD:,}")
+        logger.info(f"  current total: {total_processed_count(processed_dir):,}")
     else:
+        logger.info("Output files (test mode):")
         logger.info(f"  - {processed_x_file}")
-    logger.info(f"  - {processed_change_file}")
-    logger.info(f"  - {processed_meta_file}")
-    if purchase_delay > 0:
+        logger.info(f"  - {processed_change_file}")
+        logger.info(f"  - {processed_meta_file}")
+    if purchase_delay > 0 and not use_shards:
         delay_path = _build_delay_change_path(Path(processed_change_file), purchase_delay)
         logger.info(f"  - {delay_path} (delayed change)")
 
-    # Check for corrupted files
-    check_corrupted_files([processed_x_file, processed_change_file])
+    # Never auto-delete shard files. Legacy test files still get a soft validity check.
+    if not use_shards:
+        check_corrupted_files([processed_x_file, processed_change_file])
 
-    # Prefetch CSVs per unique ticker if needed to avoid per-chart FMP calls
-    scan_info = _parse_charts_tickers_and_date_range(
-        charts_folder, raw_data_folder_path, lookback_days, future_days, max_items, logger
-    )
-    _ensure_csv_for_tickers(
-        tickers=scan_info["tickers"],
-        raw_data_folder=raw_data_folder_path,
-        min_asof=scan_info["min_asof"],
-        max_asof=scan_info["max_asof"],
-        lookback_days=lookback_days,
-        future_days=future_days,
-        logger=logger,
-        fetch_workers=fetch_workers,
-    )
+    # Prefetch CSVs — either from the worklist tickers or a full charts-folder scan.
+    if skip_csv_fetch:
+        logger.info("Skipping CSV prefetch (--skip-csv-fetch); assuming CSVs already staged.")
+    elif worklist_names is not None:
+        scan_info = _tickers_and_dates_from_names(worklist_names)
+        logger.info(
+            "Worklist tickers: %s (as-of %s → %s)",
+            f"{len(scan_info['tickers']):,}",
+            scan_info["min_asof"],
+            scan_info["max_asof"],
+        )
+        _ensure_csv_for_tickers(
+            tickers=scan_info["tickers"],
+            raw_data_folder=raw_data_folder_path,
+            min_asof=scan_info["min_asof"],
+            max_asof=scan_info["max_asof"],
+            lookback_days=lookback_days,
+            future_days=future_days,
+            logger=logger,
+            fetch_workers=fetch_workers,
+        )
+    else:
+        scan_info = _parse_charts_tickers_and_date_range(
+            charts_folder, raw_data_folder_path, lookback_days, future_days, max_items, logger
+        )
+        _ensure_csv_for_tickers(
+            tickers=scan_info["tickers"],
+            raw_data_folder=raw_data_folder_path,
+            min_asof=scan_info["min_asof"],
+            max_asof=scan_info["max_asof"],
+            lookback_days=lookback_days,
+            future_days=future_days,
+            logger=logger,
+            fetch_workers=fetch_workers,
+        )
 
-    # Build graph data
-    processed_chart_names = load_processed_meta_file(Path(processed_meta_file), logger)
+    # Skip-set from all shard metas (or legacy single meta in test mode).
+    # Still loaded in worklist mode so a partially-written prior chunk can be resumed safely.
+    if use_shards:
+        processed_chart_names = load_all_chart_names(processed_dir)
+        logger.info(
+            "Loaded %s existing chart names from processedFiles shards",
+            f"{len(processed_chart_names):,}",
+        )
+    else:
+        processed_chart_names = load_processed_meta_file(
+            meta_path=Path(processed_meta_file),
+            charts_folder=charts_folder,
+            logger=logger,
+        )
 
     graph_data = build_graph_data(
         charts_folder,
         raw_data_folder_path,
         lookback_days,
         future_days,
-        max_items,
+        max_items if worklist_names is None else None,
         logger,
         processed_chart_names=processed_chart_names,
+        chart_names=worklist_names,
     )
 
     if not graph_data:
         logger.error("No graph data built. Aborting.")
         return
+
+    # Filter by ticker list if specified
+    if ticker_list:
+        ticker_set = set(ticker_list)
+        original_count = len(graph_data)
+        graph_data = {k: v for k, v in graph_data.items()
+                      if k.split("_")[0].upper() in ticker_set}
+        logger.info("Filtered %d charts → %d (tickers: %s)", original_count, len(graph_data),
+                     ", ".join(sorted(ticker_set)[:10]) + ("..." if len(ticker_set) > 10 else ""))
+        if not graph_data:
+            logger.warning("No charts remain after ticker filter — nothing to process")
+            return
 
     # Check initial memory
     logger.info("\nInitial system check:")
@@ -963,8 +1186,10 @@ def process_charts(
         logger.warning("⚠️  WARNING: This will likely use more than 8GB of memory!")
         logger.warning("Consider reducing the number of charts or using a smaller batch size")
 
-    # Choose transformer
-    if use_dml:
+    # Shard writes go through the optimized transformer (append-only).
+    if use_dml and use_shards:
+        logger.warning("DirectML requested but shard mode uses OPTIMIZED append path.")
+    if use_dml and not use_shards:
         logger.info("Using DirectML transformer...")
         transformer = chartDataTransformersDML
     else:
@@ -976,44 +1201,53 @@ def process_charts(
     logger.info(f"\nProcessing started at {start_time.strftime('%H:%M:%S')}")
 
     try:
-        transformer(
+        transformer_kwargs = dict(
             lookbackDays=lookback_days,
             futureDays=future_days,
             graphData=graph_data,
             chartsFolderPath=str(charts_folder),
             fileExtension=".png",
-            processedXFile=processed_x_file,
-            processedChangeFile=processed_change_file,
-            processedMetaFile=processed_meta_file,
             maxWorkers=max_workers,
             threshold=threshold,
             batchSize=batch_size,
             testMode=test_mode,
             progress_callback=progress_callback,
-            flushEveryBatches=1,  # Save after each batch
-            tickersPerFile=tickers_per_file,
+            flushEveryBatches=1,
         )
+        if use_shards and transformer is chartDataTransformersOptimized:
+            transformer_kwargs.update(
+                processedDir=str(processed_dir),
+                knownProcessedNames=processed_chart_names,
+                maxEntriesPerShard=DEFAULT_MAX_ENTRIES_PER_SHARD,
+            )
+        else:
+            transformer_kwargs.update(
+                processedXFile=processed_x_file,
+                processedChangeFile=processed_change_file,
+                processedMetaFile=processed_meta_file,
+            )
+        transformer(**transformer_kwargs)
 
         if purchase_delay > 0:
-            generate_delayed_change_file(
-                processed_meta_file=Path(processed_meta_file),
-                raw_data_folder=raw_data_folder_path,
-                purchase_delay=purchase_delay,
-                future_days=future_days,
-                processed_change_file=Path(processed_change_file),
-                processed_x_file=Path(processed_x_file),
-                logger=logger,
-        )
+            if use_shards:
+                logger.warning(
+                    "purchase_delay>0 is not yet implemented for shard outputs; skipping delayed change file."
+                )
+            else:
+                generate_delayed_change_file(
+                    processed_meta_file=Path(processed_meta_file),
+                    raw_data_folder=raw_data_folder_path,
+                    purchase_delay=purchase_delay,
+                    future_days=future_days,
+                    processed_change_file=Path(processed_change_file),
+                    processed_x_file=Path(processed_x_file),
+                    logger=logger,
+                )
 
         end_time = datetime.now()
         duration = (end_time - start_time).total_seconds()
         logger.info("\n✅ Processing completed!")
         logger.info(f"Duration: {duration:.2f} seconds")
-
-    except TimeoutRestartException:
-        # Let timeout exceptions propagate to main() for auto-restart
-        logger.warning("⏱️  Save operation timeout detected, will restart...")
-        raise
 
     except Exception as e:
         logger.error(f"\n❌ Error during processing: {e}")
@@ -1091,10 +1325,38 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Trading-day delay before measuring change. 0 keeps current behavior.",
     )
     parser.add_argument(
-        "--tickers-per-file",
+        "--output-dir",
+        default=None,
+        help="Override directory for processed output files (processedX/Change/Meta). Charts still read from project dir.",
+    )
+    parser.add_argument(
+        "--ticker-list",
+        type=str,
+        default=None,
+        help="Path to ticker list file. If set, only charts for these tickers are processed.",
+    )
+    parser.add_argument(
+        "--chart-list",
+        type=str,
+        default=None,
+        help="Path to a one-chart-name-per-line worklist. Skips full PNG folder scan.",
+    )
+    parser.add_argument(
+        "--chart-list-offset",
+        type=int,
+        default=0,
+        help="Skip this many lines from --chart-list before processing (default: 0).",
+    )
+    parser.add_argument(
+        "--chart-list-limit",
         type=int,
         default=None,
-        help="Maximum number of tickers per processedX file. If None, uses single processedX.npy file. If set (e.g., 50), splits into processedXfile1.npy, processedXfile2.npy, etc.",
+        help="Process at most this many charts from --chart-list after offset.",
+    )
+    parser.add_argument(
+        "--skip-csv-fetch",
+        action="store_true",
+        help="Do not prefetch ticker CSVs (assume the caller already staged them).",
     )
     parser.add_argument(
         "--log-level",
@@ -1102,7 +1364,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Console log level.",
     )
-    
+
     return parser.parse_args(argv)
 
 
@@ -1117,51 +1379,39 @@ def main(argv: Sequence[str] | None = None) -> None:
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
-    logger = logging.getLogger("process_charts")
 
     # Clamp process-based workers on Windows due to OS limits (~61)
     if os.name == "nt" and (args.max_workers is None or args.max_workers > 60):
         logging.info("Windows detected: clamping --max-workers from %s to 60", args.max_workers)
         args.max_workers = 60
 
-    # Auto-restart loop for timeout recovery
-    restart_delay = 10  # seconds to wait before restarting
-    attempt = 0
-    
-    while True:
-        attempt += 1
-        try:
-            logger.info(f"Starting processing (attempt {attempt})")
-            process_charts(
-                project_name=args.project,
-                lookback_days=args.lookback_days,
-                future_days=args.future_days,
-                batch_size=args.batch_size,
-                use_dml=args.use_dml,
-                test_mode=args.test_mode,
-                max_items=args.max_items,
-                max_workers=args.max_workers,
-                threshold=args.threshold,
-                purchase_delay=args.purchase_delay,
-                fetch_workers=args.fetch_workers,
-                tickers_per_file=args.tickers_per_file,
-            )
-            # If we get here, processing completed successfully
-            logger.info("✅ Processing completed successfully. Exiting.")
-            break
-            
-        except TimeoutRestartException as e:
-            logger.warning(f"⏱️  Timeout detected: {e}")
-            logger.info(f"🔄 Auto-restarting in {restart_delay} seconds...")
-            time.sleep(restart_delay)
-            # Continue the loop to restart
-            
-        except Exception as e:
-            # For other exceptions, log and exit (don't auto-restart)
-            logger.error(f"❌ Fatal error during processing: {e}")
-            import traceback
-            traceback.print_exc()
-            raise
+    # Load ticker list if specified
+    ticker_set = None
+    if args.ticker_list:
+        with open(args.ticker_list) as f:
+            raw = f.read().strip()
+        ticker_set = {t.strip().upper() for t in raw.replace("\n", ",").split(",") if t.strip()}
+        logging.info("Loaded %d tickers from %s", len(ticker_set), args.ticker_list)
+
+    process_charts(
+        project_name=args.project,
+        lookback_days=args.lookback_days,
+        future_days=args.future_days,
+        batch_size=args.batch_size,
+        use_dml=args.use_dml,
+        test_mode=args.test_mode,
+        max_items=args.max_items,
+        max_workers=args.max_workers,
+        threshold=args.threshold,
+        purchase_delay=args.purchase_delay,
+        fetch_workers=args.fetch_workers,
+        output_dir=args.output_dir,
+        ticker_list=ticker_set,
+        chart_list_path=args.chart_list,
+        chart_list_offset=args.chart_list_offset,
+        chart_list_limit=args.chart_list_limit,
+        skip_csv_fetch=args.skip_csv_fetch,
+    )
 
 
 if __name__ == "__main__":
