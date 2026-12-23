@@ -46,6 +46,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from commonPyLib.helpers.file import AppFolderPath, FileHelper  # noqa: E402
+from commonPyLib.helpers.mlChartProject import resolve_ml_chart_project  # noqa: E402
 from commonPyLib.fmp import FMP  # noqa: E402
 from src.mlResolver.chartTransformerDML import chartDataTransformersDML  # noqa: E402
 from src.mlResolver.chartTransformerOptimized import chartDataTransformersOptimized  # noqa: E402
@@ -1014,15 +1015,13 @@ def process_charts(
     """Process existing charts and generate processedX.npy and processedChange.npy files."""
     logger = logging.getLogger("process_charts")
 
-    # Get project folder paths
-    (
-        project_folder_path,
-        charts_folder_path,
-        _models_folder_path,
-        raw_data_folder,
-        processed_x_file,
-        _processed_y_file,
-    ) = AppFolderPath.getMLChartProjectFolderPath(project_name)
+    # Resolve project (supports project.json chart_style / charts_dir for paper projects)
+    project = resolve_ml_chart_project(project_name)
+    project_folder_path = str(project.project_dir)
+    charts_folder_path = str(project.charts_dir)
+    raw_data_folder = str(project.raw_data_dir)
+    processed_x_file = str(project.processed_x)
+    chart_style = project.chart_style
 
     # Override project folder for outputs if specified
     if output_dir:
@@ -1069,6 +1068,7 @@ def process_charts(
 
     logger.info("Configuration:")
     logger.info(f"Project: {project_name}")
+    logger.info(f"Chart style: {chart_style}")
     logger.info(f"Lookback: {lookback_days} days, Future: {future_days} days")
     logger.info(f"Purchase delay: {purchase_delay} trading days")
     logger.info(f"Batch Size: {batch_size}")
@@ -1187,6 +1187,10 @@ def process_charts(
         logger.warning("Consider reducing the number of charts or using a smaller batch size")
 
     # Shard writes go through the optimized transformer (append-only).
+    # Paper charts must stay on the optimized path so the exact raster is kept.
+    if chart_style == "paper" and use_dml:
+        logger.warning("Paper chart style uses the optimized transformer, not DirectML.")
+        use_dml = False
     if use_dml and use_shards:
         logger.warning("DirectML requested but shard mode uses OPTIMIZED append path.")
     if use_dml and not use_shards:
@@ -1214,6 +1218,8 @@ def process_charts(
             progress_callback=progress_callback,
             flushEveryBatches=1,
         )
+        if transformer is chartDataTransformersOptimized:
+            transformer_kwargs["chartStyle"] = chart_style
         if use_shards and transformer is chartDataTransformersOptimized:
             transformer_kwargs.update(
                 processedDir=str(processed_dir),

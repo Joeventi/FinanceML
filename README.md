@@ -5,6 +5,7 @@ Compact chart ML pipeline package extracted from a larger MachineLearningServer 
 It covers:
 
 - chart generation from Financial Modeling Prep (FMP) price data
+- optional Jiang–Kelly–Xiu paper-faithful chart rasters
 - chart processing into NumPy training arrays (including numbered shards)
 - PyTorch model training for up/down direction prediction
 - embedding export, clustering, specialist training, and local backtests
@@ -56,6 +57,8 @@ python app/scripts/generate_charts_batch.py \
   --lookback-days 5
 ```
 
+Default generation writes mplfinance PNGs into `charts/`. An optional paper-faithful path is described below and does not replace this default.
+
 ### 2) Process charts into arrays
 
 Standard process (writes numbered shards under `processedFiles/` by default):
@@ -100,6 +103,62 @@ Useful optional flags:
 - `--balanced` — balance up/down classes when sampling
 - `--tensorboard` — log metrics (requires `tensorboard`)
 - `--temperature-scale` — fit temperature on validation logits
+
+## Optional paper-faithful charts
+
+This path paints Jiang–Kelly–Xiu style binary OHLC images at the exact model size (`5d → 32×15`, `20d → 64×60`, `60d → 96×180`). Processing then skips LANCZOS resize and uses a hard binarize instead of the mplfinance 5% threshold.
+
+Default projects without `project.json` still use mplfinance `charts/`.
+
+### 1) Generate paper charts
+
+`generate_paper_charts.py` writes into `<project>/paperCharts/` and leaves `charts/` unchanged. Name sources:
+
+- `--source meta` — sample existing processed shard names (default)
+- `--source charts` — sample existing mplfinance chart names
+- `--source csv` — slide windows over ticker CSVs
+
+```bash
+python app/scripts/generate_paper_charts.py \
+  --project basic5D-5 \
+  --lookback-days 5 \
+  --max-charts 100000 \
+  --workers 16 \
+  --source meta
+```
+
+### 2) Create a paper project
+
+`init_paper_project.py` creates `devProject/<name>/project.json` with `chart_style=paper` and points `charts_dir` at the paperCharts folder:
+
+```bash
+python app/scripts/init_paper_project.py \
+  --name basic5D-5-paper \
+  --charts-dir app/files/mlChart/devProject/basic5D-5/paperCharts \
+  --lookback-days 5 \
+  --future-days 5
+```
+
+### 3) Process and train the paper project
+
+Use the same processing / training scripts, with the paper project name:
+
+```bash
+python app/scripts/process_charts_updated.py \
+  --project basic5D-5-paper \
+  --lookback-days 5 \
+  --future-days 5
+```
+
+```bash
+python app/scripts/train_model.py \
+  --project basic5D-5-paper \
+  --future-days 5 \
+  --model improved \
+  --epochs 1000
+```
+
+Paper charts stay on the optimized transformer. DirectML is skipped automatically when `chart_style=paper`.
 
 ## Clustering workflow
 
@@ -193,6 +252,8 @@ python app/scripts/generate_backtest_report.py --help
 |---|---|
 | `app/scripts/generate_charts.py` | Fetch FMP prices and create chart PNGs |
 | `app/scripts/generate_charts_batch.py` | Run chart generation in ticker batches |
+| `app/scripts/generate_paper_charts.py` | Optional paper-faithful rasters in `paperCharts/` |
+| `app/scripts/init_paper_project.py` | Optional `chart_style=paper` project pointing at a paperCharts folder |
 | `app/scripts/process_charts_updated.py` | Convert charts → processed X/change/meta (shard-aware) |
 | `app/scripts/process_charts_chunked.py` | Chunked wrapper for huge chart folders |
 | `app/scripts/split_processed_into_shards.py` | Split legacy processed files into shards |
@@ -217,7 +278,9 @@ Paths are derived from `app/commonPyLib/helpers/file.py` and write under `app/fi
 app/files/mlChart/
   rawData/                         # temporary ticker CSVs
   devProject/<project>/
-    charts/                        # chart PNGs
+    charts/                        # mplfinance chart PNGs
+    paperCharts/                   # optional paper-faithful rasters
+    project.json                   # optional; paper projects set chart_style=paper
     processedFiles/                # preferred shard outputs
       processedX1.npy
       processedChange1.npy
@@ -237,5 +300,7 @@ app/cache/fmp/                     # optional cached FMP price responses
 
 - Live IBKR paper-trading scripts from the full server are not included; local backtests are.
 - Shard mode is the default for production processing; `--test-mode` still writes single `*-test` files.
+- Default processing stays on mplfinance charts: LANCZOS resize, then the existing 5% threshold.
+- Paper projects (`chart_style=paper` in `project.json`) load exact rasters from `paperCharts/` with nearest-only size correction and hard binarize.
 - Windows process pools are capped around 60 workers in the processing scripts.
 - Clustering requires `scikit-learn` (listed in `requirements.txt`).

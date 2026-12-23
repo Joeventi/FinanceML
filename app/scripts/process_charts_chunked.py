@@ -42,7 +42,7 @@ if str(REPO_ROOT) not in sys.path:
 if str(SCRIPT_PATH.parent) not in sys.path:
     sys.path.insert(0, str(SCRIPT_PATH.parent))
 
-from commonPyLib.helpers.file import AppFolderPath  # noqa: E402
+from commonPyLib.helpers.mlChartProject import resolve_ml_chart_project  # noqa: E402
 from src.mlResolver.processedShards import (  # noqa: E402
     load_all_chart_names,
     processed_files_dir,
@@ -265,21 +265,14 @@ def main() -> None:
     state_path = Path(args.state_file)
     worklist_path = Path(args.worklist_file)
 
-    (
-        project_folder_path,
-        charts_folder_path,
-        _,
-        raw_data_folder,
-        _,
-        _,
-    ) = AppFolderPath.getMLChartProjectFolderPath(args.project)
-
-    project_folder = Path(project_folder_path)
-    charts_folder = Path(charts_folder_path)
+    project = resolve_ml_chart_project(args.project)
+    project_folder = project.project_dir
+    charts_folder = project.charts_dir
     processed_dir = processed_files_dir(project_folder)
-    raw_data_folder_path = Path(raw_data_folder)
+    raw_data_folder_path = project.raw_data_dir
 
     append_log(log_path, f"Starting scan-once chunked processing for {args.project}")
+    append_log(log_path, f"chart_style={project.chart_style} charts_dir={charts_folder}")
     append_log(
         log_path,
         f"chunk_size={args.chunk_size:,} max_chunks={args.max_chunks or 'unlimited'}",

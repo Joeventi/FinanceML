@@ -61,11 +61,11 @@ def createCharts(
     print(f"[createCharts] Found {len(allKeys)} keys, checking existing charts...", flush=True)
     sys.stdout.flush()
     
-    existedKeys = []
+    existedKeys = set()
     nonExistedKeys = []
     try:
         for filename in os.listdir(chartsFolderPath):
-            existedKeys.append(filename.split(".")[0])
+            existedKeys.add(filename.split(".")[0])
     except Exception as e:
         print(f"[createCharts] ERROR listing directory: {e}", flush=True)
         sys.stderr.write(f"[createCharts] ERROR listing directory: {e}\n")

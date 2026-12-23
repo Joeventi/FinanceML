@@ -56,46 +56,58 @@ def get_optimal_workers() -> int:
         return min(cpu_count, 8)  # Conservative for lower memory
 
 
-def process_chart_optimized(args: Tuple[str, Dict[str, Any], int, str, str]) -> Tuple[str, Optional[np.ndarray], bool, Optional[str]]:
-    """Optimized chart processing function for multiprocessing."""
-    chart_name, chart_data, lookbackDays, chartsFolderPath, fileExtension = args
-    
+def _target_wh(lookbackDays: int) -> Tuple[int, int]:
+    """Return (width, height) for PIL resize."""
+    if lookbackDays == 5:
+        return (15, 32)
+    if lookbackDays == 20:
+        return (60, 64)
+    if lookbackDays == 60:
+        return (180, 96)
+    return (60, 64)
+
+
+def process_chart_optimized(args: Tuple) -> Tuple[str, Optional[np.ndarray], bool, Optional[str]]:
+    """Optimized chart processing function for multiprocessing.
+
+    args: (chart_name, chart_data, lookbackDays, chartsFolderPath, fileExtension[, chart_style])
+    chart_style: "mplfinance" (default, LANCZOS resize) or "paper" (exact raster, no soft resize)
+    """
+    if len(args) >= 6:
+        chart_name, chart_data, lookbackDays, chartsFolderPath, fileExtension, chart_style = args[:6]
+    else:
+        chart_name, chart_data, lookbackDays, chartsFolderPath, fileExtension = args[:5]
+        chart_style = "mplfinance"
+
     try:
-        # Use PIL directly for better performance
         fileNameWithExtension = f"{chart_name}{fileExtension}"
         fullPath = os.path.join(chartsFolderPath, fileNameWithExtension)
-        
+
         if not os.path.exists(fullPath):
             return chart_name, None, False, f"File not found: {fullPath}"
-        
-        # Load and process image in one go
+
+        target_size = _target_wh(lookbackDays)  # (W, H)
+        style = (chart_style or "mplfinance").strip().lower()
+
         with Image.open(fullPath) as image:
-            # Convert to grayscale immediately
-            if image.mode != 'L':
-                image = image.convert('L')
-            
-            # Resize based on lookback days
-            if lookbackDays == 5:
-                target_size = (15, 32)
-            elif lookbackDays == 20:
-                target_size = (60, 64)
-            elif lookbackDays == 60:
-                target_size = (180, 96)
+            if image.mode != "L":
+                image = image.convert("L")
+
+            if style == "paper":
+                # Already painted at exact size — never LANCZOS (softens binary bars).
+                if image.size != target_size:
+                    image = image.resize(target_size, Image.Resampling.NEAREST)
+                arr = np.array(image, dtype=np.float32)
+                arr = (arr > 127.0).astype(np.float32) * 255.0
             else:
-                target_size = (60, 64)  # Default
-            
-            # Resize with high quality
-            image = image.resize(target_size, Image.Resampling.LANCZOS)
-            
-            # Convert to numpy array and apply threshold
-            arr = np.array(image, dtype=np.float32)
-            arr = (arr > 12.75).astype(np.float32) * 255.0  # Threshold at 5% of 255
-            
-            # Add channel dimension
+                # Existing mplfinance path: soft resize, then 5% threshold.
+                image = image.resize(target_size, Image.Resampling.LANCZOS)
+                arr = np.array(image, dtype=np.float32)
+                arr = (arr > 12.75).astype(np.float32) * 255.0
+
             matrix = arr[None, ...]  # Shape: (1, H, W)
-            
             return chart_name, matrix, True, None
-            
+
     except Exception as e:
         return chart_name, None, False, str(e)
 
@@ -143,15 +155,22 @@ def chartDataTransformersOptimized(
     use_multiprocessing: bool = True,
     maxEntriesPerShard: int = DEFAULT_MAX_ENTRIES_PER_SHARD,
     knownProcessedNames: Optional[set] = None,
+    chartStyle: str = "mplfinance",
 ):
     """
     Optimized chart transformer.
+
+    chartStyle:
+      - "mplfinance": resize with LANCZOS then soft threshold (default)
+      - "paper": exact paper raster load, nearest-only if size mismatch, hard binarize
 
     When processedDir is set (preferred), new rows are append-only into numbered
     shards under that directory. Existing shards are never rewritten in full.
 
     Legacy single-file paths (processedXFile/Change/Meta) remain supported.
     """
+    chartStyle = (chartStyle or "mplfinance").strip().lower()
+    print(f"Chart style: {chartStyle}")
     start_time = time.time()
     use_shards = bool(processedDir)
     print(f"[START] Starting optimized chart processing...")
@@ -332,7 +351,7 @@ def chartDataTransformersOptimized(
         print(f"\nProcessing batch {batch_idx + 1}/{total_batches} ({len(batch_charts)} charts)")
 
         process_args = [
-            (chart_name, chart_data, lookbackDays, chartsFolderPath, fileExtension)
+            (chart_name, chart_data, lookbackDays, chartsFolderPath, fileExtension, chartStyle)
             for chart_name, chart_data in batch_charts
         ]
         actual_workers = min(maxWorkers, len(batch_charts))
